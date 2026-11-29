@@ -1,0 +1,15 @@
+# Développement local : DynamoDB Local sur le port 8000.
+#   docker compose up -d
+#   mvn spring-boot:run -Dspring-boot.run.profiles=local
+services:
+  dynamodb:
+    image: amazon/dynamodb-local:latest
+    command: "-jar DynamoDBLocal.jar -sharedDb -dbPath /data"
+    ports:
+      - "8000:8000"
+    volumes:
+      - dynamodb-data:/data
+    user: root
+
+volumes:
+  dynamodb-data:

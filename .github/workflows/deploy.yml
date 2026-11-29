@@ -1,0 +1,117 @@
+# CD : sur main. Tests → image native → ECR (scan) → dev → (validation) → prod
+name: deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: api-deploy
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build image native
+    runs-on: ubuntu-24.04
+    outputs:
+      image: ${{ steps.push.outputs.image }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: graalvm/setup-graalvm@v1
+        with:
+          java-version: "21"
+          distribution: graalvm-community
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          cache: maven
+
+      - name: Tests
+        run: mvn -B verify
+
+      - name: Compilation native
+        run: mvn -B -Pnative -DskipTests native:compile
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - uses: aws-actions/amazon-ecr-login@v2
+        id: ecr
+
+      - name: Build et push de l'image
+        id: push
+        run: |
+          TAG="${GITHUB_SHA::12}"
+          IMAGE="${{ steps.ecr.outputs.registry }}/${{ vars.ECR_REPOSITORY }}:${TAG}"
+          # Tags immuables dans ECR : si l'image de ce commit existe déjà (relance du
+          # workflow), on la réutilise au lieu d'échouer sur le push.
+          if aws ecr describe-images --repository-name "${{ vars.ECR_REPOSITORY }}" \
+               --image-ids imageTag="$TAG" > /dev/null 2>&1; then
+            echo "Image $TAG déjà présente dans ECR : push ignoré"
+          else
+            # --provenance=false : manifeste d'image simple, sans index d'attestations
+            # (format refusé par Lambda)
+            docker build --provenance=false --platform linux/amd64 -t "$IMAGE" .
+            docker push "$IMAGE"
+          fi
+          echo "image=$IMAGE" >> "$GITHUB_OUTPUT"
+          echo "### Image : \`$IMAGE\`" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Scan de sécurité (bloque si faille critique)
+        run: |
+          TAG="${GITHUB_SHA::12}"
+          # Juste après le push, ECR n'a pas encore enregistré le scan (ScanNotFound) :
+          # le waiter de l'AWS CLI échoue aussitôt. On interroge donc l'état en boucle (5 min max).
+          for i in $(seq 1 30); do
+            STATUS=$(aws ecr describe-image-scan-findings --repository-name "${{ vars.ECR_REPOSITORY }}" \
+              --image-id imageTag="$TAG" --query 'imageScanStatus.status' --output text 2>/dev/null || echo PENDING)
+            echo "Scan : $STATUS"
+            case "$STATUS" in
+              COMPLETE) break ;;
+              FAILED|UNSUPPORTED_IMAGE) echo "::error::Scan impossible ($STATUS)"; exit 1 ;;
+            esac
+            sleep 10
+          done
+          test "$STATUS" = "COMPLETE" || { echo "::error::Scan non terminé après 5 minutes"; exit 1; }
+          CRITICAL=$(aws ecr describe-image-scan-findings \
+            --repository-name "${{ vars.ECR_REPOSITORY }}" --image-id imageTag="$TAG" \
+            --query 'imageScanFindings.findingSeverityCounts.CRITICAL' --output text)
+          echo "Failles critiques : ${CRITICAL}"
+          if [ "$CRITICAL" != "None" ] && [ "$CRITICAL" -gt 0 ]; then
+            echo "::error::$CRITICAL faille(s) critique(s) dans l'image"
+            exit 1
+          fi
+
+  deploy-dev:
+    name: Déploiement dev
+    needs: build
+    runs-on: ubuntu-24.04
+    environment: dev
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - name: Déployer
+        run: bash scripts/deploy-lambda.sh "${{ vars.LAMBDA_NAME }}" "${{ needs.build.outputs.image }}" "${{ vars.API_URL }}"
+
+  deploy-prod:
+    name: Déploiement prod
+    needs: [build, deploy-dev]
+    runs-on: ubuntu-24.04
+    environment: prod   # <- s'arrête et attend ta validation
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - name: Déployer (même image que dev)
+        run: bash scripts/deploy-lambda.sh "${{ vars.LAMBDA_NAME }}" "${{ needs.build.outputs.image }}" "${{ vars.API_URL }}"

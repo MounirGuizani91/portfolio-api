@@ -1,0 +1,45 @@
+spring:
+  application:
+    name: portfolio-api
+  main:
+    banner-mode: off
+  mvc:
+    problemdetails:
+      enabled: true
+  jackson:
+    default-property-inclusion: non_null
+
+server:
+  port: 8080
+  shutdown: graceful
+
+app:
+  table-name: ${APP_TABLE_NAME:portfolio-local}
+  dynamodb-endpoint: ${APP_DYNAMODB_ENDPOINT:}
+  content-mode: ${APP_CONTENT_MODE:file}
+  content-bucket: ${APP_CONTENT_BUCKET:}
+  content-dir: ${APP_CONTENT_DIR:./local-content}
+  admin-key: ${APP_ADMIN_KEY:}
+  admin-key-param: ${APP_ADMIN_KEY_PARAM:}
+
+---
+# Développement local : DynamoDB Local (docker compose up) + contenu sur disque
+spring:
+  config:
+    activate:
+      on-profile: local
+
+app:
+  dynamodb-endpoint: http://localhost:8000
+  content-mode: file
+  admin-key: local-admin-key
+
+---
+# Sur AWS Lambda : tout vient des variables d'environnement posées par Terraform
+spring:
+  config:
+    activate:
+      on-profile: aws
+
+app:
+  content-mode: s3
